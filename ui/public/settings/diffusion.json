@@ -1,0 +1,9 @@
+{
+  "sampler_name": "LCM",
+  "scheduler": "normal",
+  "steps": 20,
+  "cfg_scale": 1.0,
+  "width": 800,
+  "height": 600,
+  "seed": -1
+}

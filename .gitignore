@@ -1,0 +1,41 @@
+# Environment
+.env
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Vosk models
+vosk-model-en-us-0.22-lgraph/
+vosk-model-small-en-us-0.15/
+
+# Node
+ui/node_modules/
+ui/dist/
+
+# Test files
+tts_test_output.wav
+image_search_result_1.jpg
+image_search_result_2.jpg
+image_search_result_3.jpg
+test_wild.py
+image_search_test.py
+test_endpoints.py
+test_model_mgmt.py
+test_wakeword.py
+test_stt.py
+
+# Old files
+run.bat.old.neu
+server.py.old.neu
+server.py
+run.bat
+output.png
+ui/src/App.jsx.old
+ui/src/App.jsx.old1
+
+# OS
+.DS_Store
+Thumbs.db

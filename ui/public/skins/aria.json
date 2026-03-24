@@ -1,0 +1,54 @@
+{
+  "id": "aria",
+  "name": "ARIA",
+  "tagline": "Adaptive Reasoning & Interaction Agent",
+  "version": "2.1.4",
+  "emoji": "🤖",
+  "fonts": {
+    "display": "Orbitron",
+    "body": "Space Mono",
+    "displayWeights": "400;700;900",
+    "bodyWeights": "0,400;0,700;1,400"
+  },
+  "colors": {
+    "bg": "#080c10",
+    "surface": "#0d1318",
+    "surfaceAlt": "#111920",
+    "border": "#1a2830",
+    "text": "#c8dde8",
+    "textDim": "#4a6475",
+    "accent": "#00ffe7",
+    "accentSecondary": "#ff2d4e",
+    "waveSpeak": "#00ffe7",
+    "waveMic": "#ff2d4e"
+  },
+  "effects": {
+    "glowIntensity": 0.4,
+    "scanlines": 0.0,
+    "grain": 0.0,
+    "cornerBracketOpacity": 0.5,
+    "avatarGlow": true
+  },
+  "avatar": {
+    "idle": "/avatars/aria/idle.mp4",
+    "emotions": {
+      "happy": "/avatars/aria/happy.mp4",
+      "angry": "/avatars/aria/angry.mp4",
+      "sad": "/avatars/aria/sad.mp4",
+      "surprised": "/avatars/aria/surprised.mp4",
+      "thinking": "/avatars/aria/thinking.mp4"
+    }
+  },
+  "media": {
+    "default": "/avatars/aria/background.mp4",
+    "gradient": "linear-gradient(135deg, #080c10 0%, #0a1628 50%, #0d1f3c 100%)"
+  },
+  "tts": {
+    "voice": "af_heart",
+    "speed": 1.0
+  },
+  "llm": {
+    "systemPrompt": "You are ARIA, a precise and elegant AI assistant. Be concise, intelligent, and slightly formal.",
+    "temperature": 0.7
+  }
+}
