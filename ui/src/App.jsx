@@ -4,13 +4,11 @@ import ReactMarkdown from "react-markdown";
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 // ── Skin & Prompt Loading ──────────────────────────────────────────────────
-const SKIN_IDS = ["aria", "morrigan"];
-
 async function loadSkins() {
+  const ids = await fetch(`${API}/api/skins`).then(r => r.json());
   const skins = {};
-  for (const id of SKIN_IDS) {
-    const r = await fetch(`/skins/${id}.json`);
-    const skin = await r.json();
+  for (const id of ids) {
+    const skin = await fetch(`/skins/${id}.json`).then(r => r.json());
     skins[id] = skin;
   }
   return skins;
@@ -91,6 +89,63 @@ async function playTTS(text, voice, speed, audioRef) {
   }
 }
 
+// ── Streaming PCM Audio Queue ──────────────────────────────────────────────
+// Accepts raw int16 PCM chunks (base64-encoded) and plays them gaplessly
+// via Web Audio API. Each chunk is one Kokoro sentence.
+function createAudioQueue(onDone) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+  let nextStartTime = 0;
+  let pending = 0;
+  let drained = false;
+
+  function enqueue(base64Chunk) {
+    const binary = atob(base64Chunk);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const int16 = new Int16Array(bytes.buffer);
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+
+    const buffer = ctx.createBuffer(1, float32.length, 24000);
+    buffer.copyToChannel(float32, 0);
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const startAt = Math.max(now, nextStartTime);
+    source.start(startAt);
+    nextStartTime = startAt + buffer.duration;
+    pending++;
+
+    source.onended = () => {
+      pending--;
+      if (drained && pending === 0) {
+        ctx.close();
+        onDone?.();
+      }
+    };
+  }
+
+  function stop() {
+    drained = true;
+    ctx.close();
+    onDone?.();
+  }
+
+  // Call when the SSE stream is done — fires onDone once all audio finishes
+  function drain() {
+    drained = true;
+    if (pending === 0) {
+      ctx.close();
+      onDone?.();
+    }
+  }
+
+  return { enqueue, stop, drain };
+}
+
 // ── Tool System ────────────────────────────────────────────────────────────
 
 function buildSystemPrompt(skin, tools, appendix) {
@@ -144,7 +199,7 @@ function parseToolCommands(response) {
   return { commands, clean, emotion };
 }
 
-async function executeTools(commands, setMediaContent, diffusionSettings = {}) {
+async function executeTools(commands, setMediaContent, diffusionSettings = {}, setLlmReloading = null) {
   for (const cmd of commands) {
     try {
       if (cmd.type === "WEB-IMAGE") {
@@ -167,7 +222,21 @@ async function executeTools(commands, setMediaContent, diffusionSettings = {}) {
         if (!res.ok) continue;
         const data = await res.json();
         if (data.image) {
+          // Show image immediately — don't wait for LLM reload
           setMediaContent({ src: `data:image/png;base64,${data.image}`, caption: `🖼 ${cmd.query}` });
+          if (data.reloading && setLlmReloading) {
+            setLlmReloading(true);
+            // Poll /model/info until LLM is back, then re-enable Send
+            const poll = setInterval(async () => {
+              try {
+                const info = await fetch(`${API}/model/info`).then(r => r.json());
+                if (info?.model_name) {
+                  clearInterval(poll);
+                  setLlmReloading(false);
+                }
+              } catch (_) {}
+            }, 2000);
+          }
         }
       } else if (cmd.type === "WEB") {
         const res = await fetch(`${API}/search`, {
@@ -298,7 +367,7 @@ function StatusBar({ state, skin, micFlash }) {
 }
 
 // ── Header Bar ─────────────────────────────────────────────────────────────
-function HeaderBar({ skin, onSwitchSkin, allSkins, tools, onToggleTool }) {
+function HeaderBar({ skin, onSwitchSkin, allSkins, tools, onToggleTool, neverUse = new Set() }) {
   const { colors, fonts } = skin;
   return (
     <div style={{
@@ -322,6 +391,7 @@ function HeaderBar({ skin, onSwitchSkin, allSkins, tools, onToggleTool }) {
 
       <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }}>
         {TOOLS.map(({ key, label, emojiOn, emojiOff }) => {
+          if (neverUse.has(key)) return null;
           const on = tools[key];
           return (
             <button key={key} onClick={() => onToggleTool(key)} style={{
@@ -936,6 +1006,8 @@ export default function App() {
   const wsRef = useRef(null);
   const webcamVideoRef = useRef(null);
   const [micFlash, setMicFlash] = useState(false);
+  const [llmReloading, setLlmReloading] = useState(false);
+  const audioQueueRef = useRef(null);
 
   // ── Load skins, appendix, diffusion settings on mount ───────────────────
   useEffect(() => {
@@ -953,6 +1025,11 @@ export default function App() {
 
   const skin = skins[skinId];
   const allSkins = Object.values(skins);
+  const neverUse = new Set(skin?.never_use || []);
+  // Effective tools — never_use entries are always off regardless of toggle state
+  const effectiveTools = skin
+    ? Object.fromEntries(Object.entries(tools).map(([k, v]) => [k, neverUse.has(k) ? false : v]))
+    : tools;
 
   const captureWebcamFrame = () => {
     const video = webcamVideoRef.current;
@@ -1008,6 +1085,10 @@ export default function App() {
       audioRef.current.pause();
       audioRef.current = null;
     }
+    if (audioQueueRef.current) {
+      audioQueueRef.current.stop();
+      audioQueueRef.current = null;
+    }
     if (appState === "responding") setAppState("idle");
   };
 
@@ -1042,7 +1123,7 @@ export default function App() {
     setAppState("thinking");
 
     try {
-      const systemPrompt = buildSystemPrompt(skin, tools, appendix);
+      const systemPrompt = buildSystemPrompt(skin, effectiveTools, appendix);
 
       // Attached file takes priority over webcam frame
       let imageFrame = null;
@@ -1058,8 +1139,24 @@ export default function App() {
         imageFrame = captureWebcamFrame();
       }
 
-      // ── Call LLM ──────────────────────────────────────────────────────
-      const chatRes = await fetch(`${API}/chat`, {
+      // ── Call LLM via streaming SSE ────────────────────────────────────
+      let rawResponse = "";
+
+      // Set up audio queue if TTS is on
+      let audioQueue = null;
+      if (effectiveTools.TTS) {
+        setAppState("responding");
+        audioQueue = createAudioQueue(() => {
+          audioQueueRef.current = null;
+          setAppState("idle");
+        });
+        audioQueueRef.current = audioQueue;
+      }
+
+      // Add a placeholder assistant message we'll update live
+      setMessages(prev => [...prev, { role: "assistant", text: "…", ts: nowTs(), streaming: true }]);
+
+      const streamRes = await fetch(`${API}/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1068,32 +1165,73 @@ export default function App() {
           temperature: skin.llm.temperature,
           history,
           image: imageFrame || null,
+          voice: skin.tts?.voice || "af_heart",
         }),
       });
 
-      if (!chatRes.ok) throw new Error(`Chat error: ${chatRes.status}`);
-      const chatData = await chatRes.json();
-      const rawResponse = chatData.response;
+      if (!streamRes.ok) throw new Error(`Chat stream error: ${streamRes.status}`);
 
-      // ── Parse tool commands out of response ────────────────────────────
+      const reader = streamRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        // Process complete SSE messages (separated by double newline)
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop(); // keep incomplete tail
+
+        for (const part of parts) {
+          const lines = part.trim().split("\n");
+          let eventType = "message";
+          let eventData = "";
+          for (const line of lines) {
+            if (line.startsWith("event: ")) eventType = line.slice(7).trim();
+            if (line.startsWith("data: "))  eventData = line.slice(6).trim();
+          }
+          if (!eventData) continue;
+
+          if (eventType === "text") {
+            try {
+              const { text: fullText } = JSON.parse(eventData);
+              rawResponse = fullText;
+              // Update the streaming message in place
+              setMessages(prev => [
+                ...prev.slice(0, -1),
+                { role: "assistant", text: fullText, ts: nowTs(), streaming: true },
+              ]);
+            } catch (_) {}
+          } else if (eventType === "audio" && audioQueue) {
+            try {
+              const { pcm } = JSON.parse(eventData);
+              audioQueue.enqueue(pcm);
+            } catch (_) {}
+          } else if (eventType === "done") {
+            audioQueue?.drain();
+          } else if (eventType === "error") {
+            console.error("Stream error:", eventData);
+          }
+        }
+      }
+
+      // Finalise the streamed message
       const { commands, clean: response, emotion: responseEmotion } = parseToolCommands(rawResponse);
+      setMessages(prev => [...prev.slice(0, -1), { role: "assistant", text: response, ts: nowTs() }]);
 
-      // Show initial response immediately — may get replaced after web search
-      setMessages(prev => [...prev, { role: "assistant", text: response, ts: nowTs() }]);
-
-      // Fire emotion if present in first response
       if (responseEmotion) {
         setEmotion(responseEmotion);
         setTimeout(() => setEmotion(null), 100);
       }
 
       // ── Execute tools ──────────────────────────────────────────────────
-      const webCommands      = commands.filter(c => c.type === "WEB");
-      const bgCommands       = commands.filter(c => c.type !== "WEB");
+      const webCommands = commands.filter(c => c.type === "WEB");
+      const bgCommands  = commands.filter(c => c.type !== "WEB");
 
-      // IMAGE and WEB-IMAGE run in background — no second LLM pass needed
       if (bgCommands.length > 0) {
-        executeTools(bgCommands, setMediaContent, diffusionSettings);
+        executeTools(bgCommands, setMediaContent, diffusionSettings, setLlmReloading);
       }
 
       let finalResponse = response;
@@ -1146,7 +1284,6 @@ export default function App() {
               setEmotion(secondEmotion);
               setTimeout(() => setEmotion(null), 100);
             }
-            // Replace the assistant message with the informed response
             setMessages(prev => [...prev.slice(0, -1), { role: "assistant", text: secondResponse, ts: nowTs() }]);
           }
         }
@@ -1154,12 +1291,8 @@ export default function App() {
 
       setHistory(finalHistory);
 
-      // ── TTS speaks the final response ──────────────────────────────────
-      if (tools.TTS) {
-        setAppState("responding");
-        const ttsText = finalResponse.replace(/\bassistant\b/gi, "").replace(/\s{2,}/g, " ").trim();
-        await playTTS(ttsText, skin.tts.voice, skin.tts.speed, audioRef);
-      }
+      // If TTS is off we go straight back to idle (audio queue handles it when on)
+      if (!tools.TTS) setAppState("idle");
 
     } catch (err) {
       console.error(err);
@@ -1230,6 +1363,7 @@ export default function App() {
             allSkins={allSkins}
             tools={tools}
             onToggleTool={toggleTool}
+            neverUse={neverUse}
           />
           <MediaWindow
             skin={skin}
@@ -1251,7 +1385,7 @@ export default function App() {
             onStop={stopAudio}
             onToggleMic={() => toggleTool("MIC")}
             micOn={tools.MIC}
-            disabled={appState !== "idle"}
+            disabled={appState !== "idle" || llmReloading}
           />
         </div>
       </div>

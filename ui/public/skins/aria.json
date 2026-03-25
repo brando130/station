@@ -3,7 +3,7 @@
   "name": "ARIA",
   "tagline": "Adaptive Reasoning & Interaction Agent",
   "version": "2.1.4",
-  "emoji": "🤖",
+  "emoji": "\ud83e\udd16",
   "fonts": {
     "display": "Orbitron",
     "body": "Space Mono",
@@ -50,5 +50,6 @@
   "llm": {
     "systemPrompt": "You are ARIA, a precise and elegant AI assistant. Be concise, intelligent, and slightly formal.",
     "temperature": 0.7
-  }
+  },
+  "never_use": []
 }

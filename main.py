@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import queue
@@ -6,9 +7,9 @@ import threading
 import httpx
 import base64
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from google import genai
@@ -186,7 +187,8 @@ class ChatRequest(BaseModel):
     system_prompt: str = "You are a helpful assistant."
     temperature: float = 0.7
     history: list[dict] = []
-    image: str | None = None  # base64 jpeg from webcam, no data URI prefix
+    image: str | None = None   # base64 jpeg from webcam, no data URI prefix
+    voice: str | None = None   # TTS voice for /chat/stream (e.g. "af_heart")
 
 class TTSRequest(BaseModel):
     text: str
@@ -229,6 +231,23 @@ async def health():
                 results[name] = "unreachable"
     results["api"] = "ok"
     return results
+
+# ── /api/skins ─────────────────────────────────────────────────────────────
+@app.get("/api/skins")
+async def list_skins():
+    import glob, json as _json
+    from pathlib import Path
+    skins_dir = Path(__file__).parent / "ui" / "public" / "skins"
+    skin_files = sorted(skins_dir.glob("*.json"))
+    ids = []
+    for f in skin_files:
+        try:
+            skin = _json.loads(f.read_text(encoding="utf-8"))
+            if "id" in skin:
+                ids.append(skin["id"])
+        except Exception:
+            pass
+    return ids
 
 # ── /voice/enable & /voice/disable ────────────────────────────────────────
 @app.post("/voice/enable")
@@ -294,6 +313,121 @@ async def chat(req: ChatRequest):
     return {"response": content}
 
 # ── /tts ───────────────────────────────────────────────────────────────────
+
+# ── /chat/stream ───────────────────────────────────────────────────────────
+#
+# SSE endpoint. Streams two event types to the client:
+#   event: text   — full LLM response accumulated so far (for display)
+#   event: audio  — base64-encoded raw PCM int16 chunk from Kokoro (for playback)
+#   event: done   — signals end of response
+#
+# Flow: LLM token stream → sentence accumulator → Kokoro /tts/stream → PCM chunks
+#
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest):
+    messages = [{"role": "system", "content": req.system_prompt}]
+    messages += req.history
+
+    if req.image:
+        user_content = [
+            {"type": "text",      "text": req.message},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{req.image}"}},
+        ]
+    else:
+        user_content = req.message
+
+    messages.append({"role": "user", "content": user_content})
+
+    payload = {
+        "messages":    messages,
+        "temperature": req.temperature,
+        "stream":      True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+    # voice passed by frontend (we add it to ChatRequest below)
+    tts_voice = getattr(req, "voice", "af_heart") or "af_heart"
+
+    async def event_stream():
+        sentence_buf = ""
+        full_text    = ""
+
+        async with httpx.AsyncClient(timeout=120.0) as llm_client:
+            try:
+                async with llm_client.stream(
+                    "POST",
+                    f"{LLM_URL}/v1/chat/completions",
+                    json=payload,
+                ) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            token = chunk["choices"][0]["delta"].get("content", "")
+                        except Exception:
+                            continue
+                        if not token:
+                            continue
+
+                        full_text    += token
+                        sentence_buf += token
+
+                        # Emit text event so the frontend can display tokens live
+                        yield f"event: text\ndata: {json.dumps({'text': full_text})}\n\n"
+
+                        # Flush to Kokoro when we hit a sentence boundary
+                        # but NOT if a {{...}} tag is still open (arriving token by token)
+                        if re.search(r'[.!?]["\'\']?\s*$', sentence_buf.rstrip()):
+                            open_tags = sentence_buf.count('{{') - sentence_buf.count('}}')
+                            if open_tags <= 0:
+                                sentence = sentence_buf.strip()
+                                sentence_buf = ""
+                                async for audio_event in _kokoro_sentence(sentence, tts_voice):
+                                    yield audio_event
+
+            except Exception as e:
+                yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+                return
+
+        # Flush any trailing partial sentence (no terminal punctuation)
+        if sentence_buf.strip():
+            async for audio_event in _kokoro_sentence(sentence_buf.strip(), tts_voice):
+                yield audio_event
+
+        yield "event: done\ndata: {}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+async def _kokoro_sentence(sentence: str, voice: str):
+    """Yield SSE audio events for one sentence streamed from Kokoro /tts/stream."""
+    # Strip all {{...}} tool/emotion tags before speaking
+    clean = re.sub(r'\{\{[^}]+\}\}', '', sentence).strip()
+    if not clean:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as tts_client:
+            async with tts_client.stream(
+                "POST",
+                f"{TTS_URL}/tts/stream",
+                data={"text": clean, "voice": voice, "speed": 1.0},
+            ) as tts_resp:
+                if not tts_resp.is_success:
+                    print(f"[WARN] Kokoro /tts/stream returned {tts_resp.status_code}")
+                    return
+                async for chunk in tts_resp.aiter_bytes(chunk_size=4096):
+                    if chunk:
+                        encoded = base64.b64encode(chunk).decode()
+                        yield f"event: audio\ndata: {json.dumps({'pcm': encoded})}\n\n"
+    except Exception as e:
+        print(f"[WARN] Kokoro stream error: {e}")
+
+
 @app.post("/tts")
 async def tts(req: TTSRequest):
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -395,7 +529,7 @@ async def model_load(req: LoadModelRequest):
 
 # ── /diffuse ───────────────────────────────────────────────────────────────
 @app.post("/diffuse")
-async def diffuse(req: DiffuseRequest):
+async def diffuse(req: DiffuseRequest, background_tasks: BackgroundTasks):
     payload = {
         "prompt":          req.prompt,
         "negative_prompt": req.negative_prompt,
@@ -443,8 +577,9 @@ async def diffuse(req: DiffuseRequest):
 
     image_b64 = r.json()["images"][0]
 
-    # Reload LLM after diffusion
-    if current_model:
+    # Reload LLM in the background — return the image immediately
+    # Frontend should disable Send until it receives a /model/info ping confirming reload
+    async def reload_llm():
         async with httpx.AsyncClient(timeout=120.0) as client:
             try:
                 await client.post(f"{LLM_MGMT_URL}/v1/internal/model/load", json={"model_name": current_model})
@@ -452,4 +587,7 @@ async def diffuse(req: DiffuseRequest):
             except Exception as e:
                 print(f"[WARN] Could not reload LLM: {e}")
 
-    return {"image": image_b64}
+    if current_model:
+        background_tasks.add_task(reload_llm)
+
+    return {"image": image_b64, "reloading": bool(current_model)}
